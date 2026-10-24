@@ -13,7 +13,8 @@ robot (Maximus) ──UDP 10006 (JSON telemetry + drawings)───► oraculum
 oraculum gateway ──UDP 10007 (JSON joystick, STOP, ...)───► robot (LowControlBridge)    [not in match mode]
 oraculum gateway ──UDP 10008 (camera request)─────────────► robot (DebugCameraSender)  [not in match mode]
 robot ──UDP 10009 (camera frames, 3 s per request)────────► oraculum gateway
-robots ◄──UDP 10000+team (binary team messages)──────────► robots
+robots ◄──UDP 10000+team (binary team messages)──────────► robots, oraculum gateway (listen only)
+robot ──UDP 3939 (GameController return, 32 bytes)───────► GameController; oraculum gateway when it is the robots' GC host
 browser, phone, CLI ◄──HTTP 8080 (/state, /control, ...)──► oraculum gateway
 ```
 
@@ -27,19 +28,39 @@ exist. The pages use plain HTTP polling.
 | 8080 | TCP (HTTP) | clients → gateway | Pages and API | Fixed in `src/control_server.py` |
 | 10006 | UDP | robot → gateway | Telemetry and debug drawings: 10/s in practice, 1/s in match | `config.yaml` `socket.port`; robot: `DebugMessageSender` |
 | 10007 | UDP | gateway → robot | Joystick, safety commands, Get up, Sit down, Go to (practice only; never with the gateway match switch) | Robot: `LowControlBridge` |
-| 10008 | UDP | gateway → robot | Camera request (practice only; never to a robot with `sys.link` "telemetry", never with the match switch) | Robot: `DebugCameraSender`; gateway: `src/camera_hub.py` |
+| 10008 | UDP | gateway → robot | Camera request (practice only; never to a read-only robot, never to a robot with `sys.link` "telemetry", never with the match switch) | Robot: `DebugCameraSender`; gateway: `src/camera_hub.py` |
 | 10009 | UDP | robot → gateway | Camera frames, 4 per second for 3 s after each request | `config.yaml` `camera.port` (default 10009) |
 | 3838 | UDP | GameController → all | Referee state (versions 19 and 20 of the packet) | `config.yaml` `game_controller.port` |
-| 10000 + team | UDP | robot ↔ robot | Team messages (not read by oraculum) | Robot code |
+| 10000 + team | UDP | robot ↔ robot, broadcast | Team messages (SPQRMessage). The gateway listens (never sends): own team, both teams of the GameController packet, `reception.teams` | Robot: `TeamMessageSender`; gateway: `src/reception.py` |
+| 3939 | UDP | robot → GameController | GameController return packets. The gateway receives them only when the robots take this host for the GameController (simulated referee, or `gameController.address` in the robot's `settings.yaml`). It binds 3939 once at start, without reuse flags; if the GameController runs on the same host, start the GameController first (or set `reception.gc_return: false`) | Robot: `GameControllerReturnMessageSender`; gateway: `src/reception.py` |
 
 ## The gateway
 
 - `UDPReceiver` (`src/socket_client.py`) merges the packets of all robots. A robot is keyed by its IP and its player
   number, so two teams can both have a robot 3. A robot disappears 3.5 s after its last packet.
 - `GCReceiver` (`src/gc_client.py`) parses the GameController packet. `own_team` in `config.yaml` selects our team.
+- `Reception` (`src/reception.py`) receives robots on **any branch**, at the same time as the telemetry, and sends
+  nothing (also without the match switch):
+  - team messages on UDP 10000 + team. Two formats are detected per packet: `rcap` (branches `mappazzone` and
+    `RCAP2026-DEV`) and `main` (the older `main`). A packet must parse to its last byte in one format, else it is only
+    counted (other teams, unknown branches). Ports 10006-10009 (teams 6-9) are the gateway's own: not listened to.
+  - GameController return packets on UDP 3939.
+  - `GET /state` merges them per robot (sender IP, team, player) with the telemetry. Per field the newest source that
+    is fresh (3.5 s) and has the highest priority wins: telemetry > team message > GameController return. Each agent
+    has `sources` (`["debug", "team", "gc"]`), `source_age` and `readonly`. `/state` `reception` counts the packets per
+    team (decoded, unknown format) for the message budget.
+  - A robot with no telemetry is **read-only**: `readonly: true`, `sys.link: "none"`. Every command route reads only the
+    telemetry receiver, so such a robot is never a target (STOP ALL included); `/control` to its address answers 409.
+    The pages show a tag `DBG`, `TM`, `GC` (e.g. `TM · read-only`) and disable its buttons.
+  - Frames: team messages and return packets are in the robot's own team frame. The team colour comes from the
+    GameController (else from a telemetry robot of the same team); `frames.mirror_team_color` is mirrored as the
+    telemetry. With no colour known: `color: ""`, `frame: "team"`, not mirrored.
+  - Checks: `python3 tools/test_reception.py` (in-process; also the robot bytes in `tools/golden/`),
+    `python3 tools/reception_check.py <outdir>` (browser).
 - `EventLog` and `Recorder` (`src/session.py`) detect events and write recordings.
-- `CameraHub` (`src/camera_hub.py`) asks a robot for camera frames (at most once per second, only robots that send
-  telemetry) and keeps the newest frame.
+- `CameraHub` (`src/camera_hub.py`) asks a robot for camera frames (at most once per second) and keeps the newest
+  frame. It asks only robots that send debug telemetry on UDP 10006. It never asks a read-only robot, a robot with
+  `sys.link` "telemetry", or any robot when the match switch is on.
 - `ControlLock` (`src/control_lock.py`) decides which operator may drive (see [Safety Controls](Safety-Controls)).
 - `TVProgram` (`src/tv_program.py`) holds the program of the TV screens.
 - `SimGameController` (`src/sim_gc.py`) is the simulated referee. It runs only with `ORACULUM_SIM_GC`, never with the
@@ -70,7 +91,7 @@ All routes need the access token when `ORACULUM_ACCESS_TOKEN` is set (`?token=` 
 | `POST /events` | `{"add": {"text": "...", "robot": "T19 R3"}}` adds a mark; `{"delete": <id>}` deletes an event. |
 | `POST /record` | `{"on": true, "by": "<name>"}` starts; `{"on": false, "name": "<recording name>"}` stops that recording. |
 | `GET /recordings` | The list of recordings. `GET /recordings/<name>.jsonl` downloads one. |
-| `GET /camera?robot=<ip>\|<id>` | The newest camera frame (JSON, JPEG in base64), or `{"status": "waiting"}`. Each call also asks the robot for 3 s of frames, except a robot with `sys.link` "telemetry" and except in match mode. |
+| `GET /camera?robot=<ip>\|<id>` | The newest camera frame (JSON, JPEG in base64), or `{"status": "waiting"}`. Each call also asks the robot (UDP 10008, at most once per second) to send 3 s of frames to UDP 10009. The gateway does not ask a read-only robot (no debug telemetry), a robot with `sys.link` "telemetry", or any robot when the match switch is on. For these robots the robot page tells why it has no camera image. |
 | `POST /control` | A manual command `{ip, vx, vy, vtheta, isManual: true, client, operator, ...}`. Needs the control lock (else 423). Refused in READY, SET and PLAYING (403) unless `testingOverride` is true. 409 in match mode. |
 | `POST /stop` | `{robot: "<ip>" or "all", kind: "stop" \| "lie" \| "damp" \| "resume" \| "getup" \| "sit", client, name, confirm, testingOverride}`. `getup` and `sit` need the control lock (423) and get 403 in READY, SET and PLAYING without `testingOverride`. `sit` only for a robot that reports `robot` "t2" (else 409); "all" = every T2. 409 for match-mode and damped robots, and for every kind in match mode. |
 | `GET /positions` | `{frame: "team", positions: [{id, label, x, y, theta, player}]}` from `config/positions.yaml` (READY positions `ready_N`, side line `sideline_N`, `sideline_penalized`; values of the framework's `formationRCAP.yaml`). `?robot=<ip>`: the same list in the shared field frame of that robot's team (`frame: "field"`); 409 for an unknown IP. |
@@ -98,7 +119,7 @@ The telemetry schema is the set of dataclasses in the SCHEMA section of `src/soc
 
 | File | Holds |
 |---|---|
-| `config.yaml` | Field file (`fieldRCAP.yaml`, 22 × 14 m), ports, `own_team`, team colour to mirror, drawing paths to hide, `match` (the match switch, default `false`). |
+| `config.yaml` | Field file (`fieldRCAP.yaml`, 22 × 14 m), ports, `own_team`, team colour to mirror, drawing paths to hide, `match` (the match switch, default `false`), `reception` (switches `debug`, `team_messages`, `gc_return`, all on by default; extra `teams`). |
 | `config/positions.yaml` | The positions of `GET /positions` and `POST /goto {pos}`, in the team frame (own goal at -x). |
 | `config/teams.yaml` | Team numbers → names and colours (the TV shows "SPQR" for 19). |
 | `fields/*.yaml` | Field dimensions. |
